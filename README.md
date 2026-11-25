@@ -1,25 +1,35 @@
-﻿# DuckDuckGo Playwright Automation
+# DuckDuckGo Playwright Automation & Camtasia-Style Zoom Service
 
-Тестовое задание по автоматизации поиска DuckDuckGo с использованием Playwright и Python.
+Решение задач стажировки (Task 1 + Task 2): запись сценариев браузера в Playwright, захват событий зума (клавиша `F5` и `window.__zoomAt(x, y)`), постобработка видео через `ffmpeg` (`zoompan`) и контейнеризованный веб-сервис на Flask + Apache + PostgreSQL.
 
-## Структура проекта:
-- \qscript.py\ — автоматизация поиска, скрипты визуальных эффектов (курсор, подсветка, ripple-эффект, коллаут).
-- \capture_video.py\ — запуск браузера и запись видеопрохождения.
-- \input.csv\ — входные данные для поиска.
-- \requirements.txt\ — зависимости проекта.
-- \video/\ — результат работы (записанный ролик).
-# Internship Task 1: Web Service and Database in Docker
+## Структура проекта
+- `qscript.py` — автоматизация поиска DuckDuckGo, визуальные эффекты курсора и захват событий зума (`F5`, `window.__zoomAt(x, y)`, цветное кольцо-индикатор, sidecar `<video>.zoom.json`).
+- `apply_zoom.py` — CLI-утилита постобработки видео с помощью `ffmpeg` (`zoompan`, плавный smoothstep ease-in/hold/ease-out, `clip`-центрирование, поддержка нескольких пар `in`/`out` и открытого `in`, флаги `--dry-run` и `--ffmpeg`).
+- `capture_video.py` — CSV-раннер записи и загрузки видео (включая `.zoom.json`) на сервер.
+- `video_client.py` — HTTP-клиент для загрузки видео/sidecar и запуска/проверки обработки.
+- `web_service.py` — Flask-сервис с хранением метаданных и статусов обработки в PostgreSQL (`POST /upload`, `POST /jobs/<id>/process`, `GET /jobs/<id>`, `GET /get_video_url`, `GET /videos`).
+- `tests/test_zoom.py` — unit- и интеграционные тесты (`pytest`).
+- `Dockerfile`, `docker-compose.yml`, `apache-config.conf`, `app.wsgi` — Docker-стек с установленным `ffmpeg` и PostgreSQL 16.
 
-Решение первой задачи стажировки: перенос видео веб-сервиса и базы данных в изолированные Docker-контейнеры под управлением Docker Compose.
+## Быстрый старт (локально)
+Запись видео с событиями зума:
+```bash
+python capture_video.py --csv input.csv
+```
 
-## Архитектура
-Проект состоит из двух контейнеров, описанных в `docker-compose.yml`:
-1. **web** — веб-сервер **Apache 2 с модулем mod_wsgi**, обслуживающий Flask-приложение (`web_service.py`). Слушает порт `80` внутри контейнера и проброшен на порт `8000` хоста (`8000:80`).
-2. **db** — реляционная СУБД **PostgreSQL 16**.
-   - Сервис `web` ожидает полной готовности базы данных через проверку `healthcheck` (`pg_isready`).
-   - Данные БД и загруженные видео сохраняются между перезапусками благодаря именованным томам Docker: `db_data` и `uploads`.
+Постобработка видео через `apply_zoom.py`:
+```bash
+python apply_zoom.py --video video/TestCompany.webm --dry-run
+python apply_zoom.py --video video/TestCompany.webm
+```
 
-## Запуск проекта
-Сборка и запуск контейнеров с нуля:
+Запуск тестов:
+```bash
+pytest -v
+```
+
+## Запуск Docker-сервиса
 ```bash
 docker compose up --build
+```
+После загрузки видео на `POST /upload` (с файлом `sidecar`) сервис автоматически запускает `apply_zoom.py` в фоне или по запросу `POST /jobs/<id>/process` и сохраняет `processed_video_url` и `zoom_status` в PostgreSQL.

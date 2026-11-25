@@ -12,6 +12,8 @@ services:
       DB_USER: video_user
       DB_PASSWORD: video_pass
       UPLOAD_FOLDER: /app/uploads
+      FFMPEG_BIN: ffmpeg
+      AUTO_PROCESS_ZOOM: "true"
     depends_on:
       db:
         condition: service_healthy
