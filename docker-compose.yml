@@ -14,12 +14,16 @@ services:
       UPLOAD_FOLDER: /app/uploads
       FFMPEG_BIN: ffmpeg
       AUTO_PROCESS_ZOOM: "true"
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
     depends_on:
       db:
         condition: service_healthy
 
   db:
     image: postgres:16
+    ports:
+      - "5432:5432"
     environment:
       POSTGRES_DB: videos
       POSTGRES_USER: video_user

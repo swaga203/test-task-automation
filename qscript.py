@@ -2,7 +2,6 @@ import json
 import os
 import time
 from typing import Any
-from playwright.sync_api import sync_playwright
 
 PATH_TO_VIDEO_FOLDER = "./video"
 DEFAULT_VIEWPORT = {"width": 1280, "height": 720}
@@ -262,6 +261,8 @@ def CaptureVideo_Magento(
     }
 
     try:
+        from playwright.sync_api import sync_playwright
+
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=False)
 

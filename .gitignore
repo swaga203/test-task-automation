@@ -1,0 +1,10 @@
+videos.db
+__pycache__/
+*.pyc
+.vs/
+uploads/
+video/
+test.mp4
+test2.mp4
+.env
+.pytest_cache/

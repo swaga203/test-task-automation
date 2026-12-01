@@ -1,10 +1,12 @@
+import csv
+import io
 import json
 import os
 import sys
 import threading
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from flask import Flask, request, jsonify, g, send_from_directory
+from flask import Flask, request, jsonify, g, send_from_directory, render_template_string
 
 from apply_zoom import apply_zoom, default_output_path
 
@@ -84,8 +86,33 @@ def init_db():
             cursor.execute(
                 "UPDATE videos SET zoom_status = 'pending', updated_at = NOW() WHERE zoom_status = 'processing';"
             )
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS companies (
+                    id SERIAL PRIMARY KEY,
+                    company_name TEXT NOT NULL UNIQUE,
+                    language TEXT,
+                    country TEXT,
+                    postcode TEXT,
+                    city TEXT,
+                    street TEXT,
+                    house_no TEXT,
+                    web TEXT,
+                    status INTEGER,
+                    impressum_url TEXT,
+                    legal_name TEXT,
+                    postal_address TEXT,
+                    handelsregister TEXT,
+                    vat_number TEXT,
+                    phone TEXT,
+                    email TEXT,
+                    responsible_person TEXT,
+                    raw_json JSONB,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
         conn.close()
-        print("[init_db] Table 'videos' verified/created.")
+        print("[init_db] Tables 'videos' and 'companies' verified/created.")
     except Exception as e:
         print(f"[init_db] Warning: {e}", file=sys.stderr)
 
@@ -184,8 +211,149 @@ def index():
             "get_job": "GET /jobs/<id>",
             "get_video_url": "GET /get_video_url?company_name=...",
             "list_videos": "GET /videos",
+            "upload_companies_form": "GET /upload_companies",
+            "upload_companies": "POST /upload_companies",
+            "list_companies": "GET /companies",
+            "get_company": "GET /companies/<company_name>",
         },
     }), 200
+
+
+UPLOAD_COMPANIES_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Upload Companies CSV</title>
+</head>
+<body>
+  <h1>Upload Companies CSV</h1>
+  <p>CSV format: UTF-8, semicolon-delimited (<code>;</code>), double-quoted (<code>"</code>).</p>
+  <form action="/upload_companies" method="post" enctype="multipart/form-data">
+    <input type="file" name="file" accept=".csv,text/csv" required>
+    <button type="submit">Upload CSV</button>
+  </form>
+  <p><a href="/companies">View imported companies (JSON)</a></p>
+</body>
+</html>
+"""
+
+
+def _norm_csv_cell(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+@app.route("/upload_companies", methods=["GET", "POST"])
+def upload_companies():
+    if request.method == "GET":
+        return render_template_string(UPLOAD_COMPANIES_HTML), 200
+
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return jsonify({"error": "Missing CSV file field 'file'"}), 400
+
+    raw_bytes = file.read()
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return jsonify({"error": "CSV file must be UTF-8 encoded"}), 400
+
+    reader = csv.DictReader(io.StringIO(text), delimiter=";", quotechar='"')
+    if not reader.fieldnames:
+        return jsonify({"error": "CSV file is empty or missing header row"}), 400
+
+    reader.fieldnames = [h.strip() if h else "" for h in reader.fieldnames]
+    if "Company Name" not in reader.fieldnames or "Web" not in reader.fieldnames:
+        return jsonify({"error": "CSV must contain 'Company Name' and 'Web' columns"}), 400
+
+    imported = 0
+    updated = 0
+    total_rows = 0
+
+    db = get_db()
+    with db.cursor() as cursor:
+        for row in reader:
+            company_name = _norm_csv_cell(row.get("Company Name"))
+            if not company_name:
+                continue
+
+            total_rows += 1
+            cursor.execute(
+                """
+                INSERT INTO companies (
+                    company_name, language, country, postcode, city, street, house_no, web, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (company_name) DO UPDATE SET
+                    language = EXCLUDED.language,
+                    country = EXCLUDED.country,
+                    postcode = EXCLUDED.postcode,
+                    city = EXCLUDED.city,
+                    street = EXCLUDED.street,
+                    house_no = EXCLUDED.house_no,
+                    web = EXCLUDED.web,
+                    updated_at = NOW()
+                RETURNING (xmax = 0) AS inserted;
+                """,
+                (
+                    company_name,
+                    _norm_csv_cell(row.get("Language")),
+                    _norm_csv_cell(row.get("Country")),
+                    _norm_csv_cell(row.get("Postcode")),
+                    _norm_csv_cell(row.get("City")),
+                    _norm_csv_cell(row.get("Street")),
+                    _norm_csv_cell(row.get("HouseNo")),
+                    _norm_csv_cell(row.get("Web")),
+                ),
+            )
+            res = cursor.fetchone()
+            if res and res["inserted"]:
+                imported += 1
+            else:
+                updated += 1
+        db.commit()
+
+    return jsonify({
+        "imported": imported,
+        "updated": updated,
+        "total_rows": total_rows,
+    }), 200
+
+
+@app.route("/companies", methods=["GET"])
+def list_companies():
+    status_param = request.args.get("status")
+    db = get_db()
+    with db.cursor() as cursor:
+        if status_param is not None and status_param != "":
+            try:
+                status_code = int(status_param)
+            except ValueError:
+                return jsonify({"error": "Query parameter 'status' must be an integer"}), 400
+            cursor.execute(
+                "SELECT * FROM companies WHERE status = %s ORDER BY id ASC",
+                (status_code,),
+            )
+        else:
+            cursor.execute("SELECT * FROM companies ORDER BY id ASC")
+        rows = cursor.fetchall()
+    return jsonify([dict(row) for row in rows]), 200
+
+
+@app.route("/companies/<path:company_name>", methods=["GET"])
+def get_company(company_name: str):
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute(
+            "SELECT * FROM companies WHERE company_name = %s LIMIT 1",
+            (company_name.strip(),),
+        )
+        row = cursor.fetchone()
+    if not row:
+        return jsonify({"error": "Company not found"}), 404
+    return jsonify(dict(row)), 200
 
 
 @app.route("/upload", methods=["POST"])
