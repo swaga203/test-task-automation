@@ -1,8 +1,9 @@
-# DuckDuckGo Playwright Automation, Camtasia Zoom & Impressum DeepSeek Service
+# DuckDuckGo Playwright Automation, Camtasia Zoom, Impressum & Magento AI Cart Agent
 
-Решение задач стажировки (Task 1 + Task 2 + Task 3):
+Решение задач стажировки (Task 1 + Task 2 + Task 3 + Task 4):
 - **Task 1–2**: запись сценариев браузера в Playwright, захват событий зума (`F5`, `window.__zoomAt(x, y)`), постобработка через `ffmpeg` (`zoompan`) и контейнеризованный веб-сервис на Flask + Apache + PostgreSQL.
 - **Task 3**: веб-интерфейс и API для импорта компаний из CSV в PostgreSQL (`companies`), поиск страниц Impressum/Imprint, оптимизация текста под бюджет токенов и извлечение юридических реквизитов через DeepSeek API (`enrich_companies.py`).
+- **Task 4**: AI-агент на базе Playwright CDP + `browser-use==1.0.6` + DeepSeek (`magento_cart_agent.py`) для обхода списка магазинов из `urls.txt`, обхода cookie-баннеров, добавления товара в корзину, независимой проверки `localStorage['mage-cache-storage']` через CDP, детекции Cloudflare и не-Magento платформ, а также сохранения скриншотов формы оформления заказа.
 
 ## Структура проекта
 - `qscript.py` — автоматизация поиска DuckDuckGo, визуальные эффекты курсора и захват событий зума (`F5`, `window.__zoomAt(x, y)`, цветное кольцо-индикатор, sidecar `<video>.zoom.json`).
@@ -14,17 +15,36 @@
 - `impressum.py` — нормализация и проверка URL, поиск ссылок Impressum/Imprint, очистка HTML, оптимизация текста (`MAX_TEXT_CHARS = 8000`, удаление boilerplate, head+tail «сэндвич» и fallback), клиент DeepSeek API и оценка статусов (`CompanyStatus`).
 - `enrich_companies.py` — автономный скрипт обогащения компаний из PostgreSQL (`--company`, `--limit`, `--status`).
 - `companies.csv` — пример CSV с колонкой `Web`.
-- `tests/test_zoom.py`, `tests/test_impressum.py` — unit- и интеграционные тесты (`pytest`).
+- `magento_cart_agent.py` — AI-агент (Playwright persistent context over CDP + `browser-use==1.0.6` + `verify_magento_cart` + скриншоты checkout).
+- `urls.txt` — список целевых доменов для Task 4.
+- `tests/test_zoom.py`, `tests/test_impressum.py`, `tests/test_magento_agent.py` — unit- и интеграционные тесты (`pytest`).
 - `Dockerfile`, `docker-compose.yml`, `apache-config.conf`, `app.wsgi` — Docker-стек с `ffmpeg` и PostgreSQL 16.
 
-## Настройка окружения (Task 3)
+## Настройка окружения (Task 3 & Task 4)
 Создайте локальный `.env` (не коммитится в Git) на основе `.env.example` и укажите ваш ключ DeepSeek:
 ```env
 DEEPSEEK_API_KEY=sk-...
 DEEPSEEK_MODEL=deepseek-chat
+MAGENTO_MODEL=deepseek-flash
 ```
 
-## Запуск Docker-сервиса
+## Запуск Task 4 (`magento_cart_agent.py`)
+Установите зависимости (и при необходимости Chromium для Playwright):
+```bash
+pip install -r requirements.txt
+playwright install chromium
+```
+Если не скачивать Chromium через Playwright, можно использовать установленный Chrome или Edge (`--channel chrome` / `--channel msedge`):
+```bash
+python magento_cart_agent.py --urls urls.txt --channel msedge
+```
+Дополнительные опции:
+- `--llm auto|deepseek|openai|anthropic|google`, `--model deepseek-flash`, `--api-key ...`, `--env-file .env`
+- `--cdp-port 9222`, `--profile-dir <dir>`, `--channel chrome|msedge`, `--executable-path <path>`, `--headless`
+- `--proxy http://user:pass@host:port`, `--user-agent "..."`, `--cookies cookies.json`, `--stealth-js`
+- `--max-steps 30`, `--timeout 180`, `--stop-on-success`, `--screenshot-dir checkout_screenshots`, `--output magento_cart_results.json`
+
+## Запуск Docker-сервиса (Task 1–3)
 ```bash
 docker compose up --build
 ```
