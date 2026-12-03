@@ -9,4 +9,8 @@ dist/
 checkout_screenshots/
 magento_cart_results.json
 results*.json
+extensions/
+.chrome-profile/
+qwfv_results.json
+
 

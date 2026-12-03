@@ -1,0 +1,1123 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Sequence
+from urllib.parse import urljoin
+
+import requests
+
+from address_entry import (
+    CITY_SELECTORS,
+    COUNTRY_SELECTORS,
+    POSTCODE_SELECTORS,
+    STREET_SELECTORS,
+    is_address_complete,
+    merge_missing_address_fields,
+    perform_address_entry_scenario,
+)
+from enrich_companies import (
+    enrich_one_company,
+    ensure_companies_table,
+    get_db_connection,
+    load_dotenv_file,
+)
+from impressum import CompanyStatus, normalize_url
+from magento_cart_agent import (
+    MAGE_CACHE_JS,
+    PAGE_INSPECT_JS,
+    detect_cloudflare_signals,
+    detect_platform_signals,
+    parse_mage_cache_result,
+)
+from video_client import UploadVideo
+
+QWFV_EXTENSION_URL = (
+    "https://download.qaddress.com/test/qwfv-integration-chrome-extension-1.0.0.zip"
+)
+DEFAULT_EXTENSION_DIR = "./extensions/qwfv-integration-chrome-extension-1.0.0"
+DEFAULT_PROFILE_DIR = "./.chrome-profile"
+
+COOKIE_ACCEPT_SELECTORS: tuple[str, ...] = (
+    "#uc-btn-accept-banner",
+    'button[data-testid="uc-accept-all-button"]',
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    "#CybotCookiebotDialogBodyButtonAccept",
+    ".cf2-accept-all",
+    'button[data-cookiefirst-action="accept"]',
+    "#btn-cookie-allow",
+    'button:has-text("Alle akzeptieren")',
+    'button:has-text("Alles akzeptieren")',
+    'button:has-text("Accept all")',
+    'button:has-text("Accept All")',
+    'button:has-text("Akzeptieren")',
+    'button:has-text("Zustimmen")',
+    'a:has-text("Alle akzeptieren")',
+    'a:has-text("Accept all")',
+)
+
+ADD_TO_CART_SELECTORS: tuple[str, ...] = (
+    "#product-addtocart-button",
+    "button.tocart",
+    'button[title="In den Warenkorb"]',
+    'button[title="Add to Cart"]',
+    'button:has-text("In den Warenkorb")',
+    'button:has-text("Add to Cart")',
+    'button:has-text("In den Einkaufswagen")',
+)
+
+PRODUCT_LINK_SELECTORS: tuple[str, ...] = (
+    "a.product-item-link",
+    ".product-item-info a.product-item-photo",
+    ".product-item a[href]",
+    ".products-grid a[href]",
+    ".product-items a[href]",
+    "main a[href$='.html']",
+)
+
+CATEGORY_LINK_SELECTORS: tuple[str, ...] = (
+    "nav.navigation a[href]",
+    "header nav a[href]",
+    ".nav-sections a[href]",
+)
+
+CHECKOUT_TRIGGER_SELECTORS: tuple[str, ...] = (
+    "#top-cart-btn-checkout",
+    'button[data-role="proceed-to-checkout"]',
+    'button:has-text("Zur Kasse")',
+    'a:has-text("Zur Kasse")',
+    'button:has-text("Proceed to Checkout")',
+    'a:has-text("Proceed to Checkout")',
+    'a[href*="/checkout"]',
+)
+
+MINICART_SELECTORS: tuple[str, ...] = (
+    ".minicart-wrapper a.showcart",
+    "a.action.showcart",
+    '[data-block="minicart"] a',
+)
+
+LOGGER = logging.getLogger("capture_address_video")
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _pre_load_env(argv: Sequence[str] | None = None) -> str:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", default=os.environ.get("QWFV_ENV_FILE", ".env"))
+    pre_args, _ = pre.parse_known_args(list(argv) if argv is not None else None)
+    load_dotenv_file(pre_args.env_file)
+    return pre_args.env_file
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    val = os.environ.get(name)
+    if not val:
+        return default
+    try:
+        return int(val.strip())
+    except ValueError:
+        return default
+
+
+def sanitize_company_filename(company_name: str) -> str:
+    cleaned = "".join(c if c.isalnum() else "_" for c in company_name.strip())
+    return cleaned or "company"
+
+
+def _locate_manifest_dir(root_dir: Path) -> Path | None:
+    if (root_dir / "manifest.json").is_file():
+        return root_dir
+    if not root_dir.exists():
+        return None
+    for candidate in sorted(root_dir.rglob("manifest.json")):
+        if candidate.is_file():
+            return candidate.parent
+    return None
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (dest_resolved / member.filename).resolve()
+            if not str(member_path).startswith(str(dest_resolved)):
+                raise ValueError(f"Unsafe zip member path: {member.filename}")
+        zf.extractall(dest_resolved)
+
+
+def ensure_extension_installed(
+    extension_dir: str | Path,
+    download_url: str = QWFV_EXTENSION_URL,
+    auto_download: bool = True,
+) -> Path:
+    target_dir = Path(extension_dir)
+    found = _locate_manifest_dir(target_dir)
+    if found is not None:
+        return found.resolve()
+
+    if not auto_download:
+        raise FileNotFoundError(
+            f"QWFV extension manifest.json not found in {target_dir}. "
+            f"Download and extract {download_url} there."
+        )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = target_dir.parent / "qwfv-integration-chrome-extension-1.0.0.zip"
+    LOGGER.info("Downloading QWFV extension from %s ...", download_url)
+    resp = requests.get(download_url, timeout=60)
+    resp.raise_for_status()
+    zip_path.write_bytes(resp.content)
+
+    try:
+        _safe_extract_zip(zip_path, target_dir)
+    finally:
+        if zip_path.exists():
+            zip_path.unlink()
+
+    found = _locate_manifest_dir(target_dir)
+    if found is None:
+        raise FileNotFoundError(
+            f"Extracted {download_url}, but manifest.json was not found under {target_dir}"
+        )
+    return found.resolve()
+
+
+def fetch_companies_without_video(
+    company_name: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = ["(v.company_name IS NULL OR NULLIF(TRIM(v.video_url), '') IS NULL)"]
+    params: list[Any] = []
+
+    if company_name:
+        clauses.append("c.company_name = %s")
+        params.append(company_name.strip())
+
+    where_sql = f"WHERE {' AND '.join(clauses)}"
+    limit_sql = ""
+    if limit is not None and limit > 0:
+        limit_sql = "LIMIT %s"
+        params.append(limit)
+
+    query = f"""
+        SELECT c.*
+        FROM companies c
+        LEFT JOIN videos v ON v.company_name = c.company_name
+        {where_sql}
+        ORDER BY c.id ASC
+        {limit_sql};
+    """
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(query, tuple(params))
+            return [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
+
+
+def _fetch_company_by_id(company_id: int) -> dict[str, Any] | None:
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM companies WHERE id = %s LIMIT 1;", (company_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def update_company_address_and_status(
+    company_id: int,
+    *,
+    postcode: str | None = None,
+    city: str | None = None,
+    street: str | None = None,
+    house_no: str | None = None,
+    country: str | None = None,
+    status: int | None = None,
+) -> None:
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE companies
+                SET postcode = COALESCE(NULLIF(TRIM(postcode), ''), %s),
+                    city = COALESCE(NULLIF(TRIM(city), ''), %s),
+                    street = COALESCE(NULLIF(TRIM(street), ''), %s),
+                    house_no = COALESCE(NULLIF(TRIM(house_no), ''), %s),
+                    country = COALESCE(NULLIF(TRIM(country), ''), %s),
+                    status = COALESCE(%s, status),
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (postcode, city, street, house_no, country, status, company_id),
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def ensure_company_postal_address(
+    row: dict[str, Any],
+    *,
+    timeout: int = 15,
+    use_playwright_fallback: bool = True,
+) -> tuple[dict[str, Any], str, bool]:
+    if is_address_complete(row):
+        return dict(row), "DB", True
+
+    company_id = int(row["id"])
+    company_name = row["company_name"]
+    LOGGER.info("[%s] Missing address columns in DB -> running Impressum fallback", company_name)
+
+    with requests.Session() as session:
+        enrich_one_company(
+            row=row,
+            session=session,
+            timeout=timeout,
+            use_playwright_fallback=use_playwright_fallback,
+        )
+
+    refreshed = _fetch_company_by_id(company_id) or dict(row)
+    raw_json = refreshed.get("raw_json")
+    if isinstance(raw_json, str):
+        try:
+            raw_json = json.loads(raw_json)
+        except json.JSONDecodeError:
+            raw_json = {}
+    extracted_postal = raw_json.get("postal_address") if isinstance(raw_json, dict) else None
+    merged = merge_missing_address_fields(refreshed, extracted_postal)
+
+    for key in ("postcode", "city", "street", "house_no", "country"):
+        if merged.get(key) and not str(refreshed.get(key) or "").strip():
+            refreshed[key] = merged[key]
+
+    complete = is_address_complete(refreshed)
+    new_status = int(CompanyStatus.OK) if complete else int(CompanyStatus.ADDRESS_INCOMPLETE)
+    update_company_address_and_status(
+        company_id,
+        postcode=merged.get("postcode"),
+        city=merged.get("city"),
+        street=merged.get("street"),
+        house_no=merged.get("house_no"),
+        country=merged.get("country"),
+        status=new_status,
+    )
+    refreshed["status"] = new_status
+    return refreshed, "Impressum", complete
+
+
+def _read_manifest_info(ext_dir: Path | None) -> tuple[str, bool]:
+    if ext_dir is None:
+        return "qWFV", True
+    manifest_path = Path(ext_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return "qWFV", True
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        name = str(data.get("name") or "qWFV").strip()
+        has_bg_sw = bool((data.get("background") or {}).get("service_worker"))
+        return name, has_bg_sw
+    except Exception:
+        return "qWFV", True
+
+
+def _inspect_loaded_extensions_page(context: Any, expected_name: str) -> str | None:
+    pages = getattr(context, "pages", [])
+    if not callable(getattr(context, "new_page", None)) and not pages:
+        return None
+    page = pages[0] if pages else context.new_page()
+    try:
+        page.goto("chrome://extensions/", wait_until="domcontentloaded", timeout=10000)
+        page.wait_for_timeout(600)
+        found_id = page.evaluate(
+            """(expectedName) => {
+                const mgr = document.querySelector('extensions-manager');
+                if (!mgr || !mgr.shadowRoot) return null;
+                const itemList = mgr.shadowRoot.querySelector('extensions-item-list');
+                if (!itemList || !itemList.shadowRoot) return null;
+                const items = Array.from(itemList.shadowRoot.querySelectorAll('extensions-item'));
+                const target = expectedName.toLowerCase();
+                for (const item of items) {
+                    const nameEl = item.shadowRoot ? item.shadowRoot.querySelector('#name') : null;
+                    const name = (nameEl ? nameEl.textContent : '').trim().toLowerCase();
+                    if (name === target || name.includes(target)) {
+                        return item.getAttribute('id') || 'loaded';
+                    }
+                }
+                if (items.length > 0) {
+                    return items[0].getAttribute('id') || 'loaded';
+                }
+                return null;
+            }""",
+            expected_name,
+        )
+        return str(found_id) if found_id else None
+    except Exception:
+        return None
+
+
+def verify_extension_loaded(
+    context: Any,
+    ext_dir: Path | None = None,
+    timeout_ms: int = 8000,
+) -> str:
+    expected_name, has_bg_sw = _read_manifest_info(ext_dir)
+
+    def _find_ext_id() -> str | None:
+        for sw in getattr(context, "service_workers", []):
+            url = getattr(sw, "url", "") or ""
+            if url.startswith("chrome-extension://"):
+                parts = url.split("/")
+                if len(parts) >= 3 and parts[2]:
+                    return parts[2]
+        return None
+
+    ext_id = _find_ext_id()
+    if ext_id:
+        return ext_id
+
+    if has_bg_sw:
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            remaining = max(250, int((deadline - time.monotonic()) * 1000))
+            try:
+                sw = context.wait_for_event("serviceworker", timeout=min(1000, remaining))
+                url = getattr(sw, "url", "") or ""
+                if url.startswith("chrome-extension://"):
+                    parts = url.split("/")
+                    if len(parts) >= 3 and parts[2]:
+                        return parts[2]
+            except Exception:
+                ext_id = _find_ext_id()
+                if ext_id:
+                    return ext_id
+                time.sleep(0.2)
+
+    inspected_id = _inspect_loaded_extensions_page(context, expected_name)
+    if inspected_id:
+        return inspected_id
+
+    raise RuntimeError(
+        f"Extension '{expected_name}' did not appear in service_workers or chrome://extensions. "
+        "Ensure bundled Playwright Chromium is used in headed mode with persistent context."
+    )
+
+
+def _dismiss_overlays(page: Any) -> None:
+    for selector in COOKIE_ACCEPT_SELECTORS:
+        try:
+            loc = page.locator(selector).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=1500)
+                page.wait_for_timeout(400)
+        except Exception:
+            continue
+
+    try:
+        page.evaluate(
+            """() => {
+                const uc = document.querySelector('#usercentrics-root');
+                if (uc && uc.shadowRoot) {
+                    const btn = uc.shadowRoot.querySelector('button[data-testid="uc-accept-all-button"], button[data-testid="uc-deny-all-button"]');
+                    if (btn) btn.click();
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+
+def _is_checkout_address_form_visible(page: Any) -> bool:
+    has_country_or_postcode = False
+    has_street_or_city = False
+    for sel in (*COUNTRY_SELECTORS, *POSTCODE_SELECTORS):
+        try:
+            loc = page.locator(sel)
+            for i in range(loc.count()):
+                if loc.nth(i).is_visible():
+                    has_country_or_postcode = True
+                    break
+        except Exception:
+            continue
+        if has_country_or_postcode:
+            break
+
+    for sel in (*STREET_SELECTORS, *CITY_SELECTORS):
+        try:
+            loc = page.locator(sel)
+            for i in range(loc.count()):
+                if loc.nth(i).is_visible():
+                    has_street_or_city = True
+                    break
+        except Exception:
+            continue
+        if has_street_or_city:
+            break
+
+    return has_country_or_postcode and has_street_or_city
+
+
+def _scroll_address_form_into_view(page: Any) -> None:
+    for sel in (*COUNTRY_SELECTORS, *POSTCODE_SELECTORS, *STREET_SELECTORS):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.scroll_into_view_if_needed()
+                return
+        except Exception:
+            continue
+
+
+def _select_required_product_options(page: Any) -> None:
+    try:
+        selects = page.locator("select.super-attribute-select, form#product_addtocart_form select")
+        for i in range(selects.count()):
+            sel = selects.nth(i)
+            if not sel.is_visible():
+                continue
+            val = sel.evaluate(
+                """el => {
+                    const opts = Array.from(el.options || []);
+                    const valid = opts.find(o => o.value && !o.disabled);
+                    return valid ? valid.value : null;
+                }"""
+            )
+            if val:
+                sel.select_option(value=val)
+                page.wait_for_timeout(250)
+    except Exception:
+        pass
+
+    try:
+        swatch_groups = page.locator(".swatch-attribute")
+        for i in range(swatch_groups.count()):
+            group = swatch_groups.nth(i)
+            if not group.is_visible():
+                continue
+            if group.locator(".swatch-option.selected").count() > 0:
+                continue
+            opt = group.locator(".swatch-option:not(.disabled)").first
+            if opt.count() > 0 and opt.is_visible():
+                opt.click(timeout=1500)
+                page.wait_for_timeout(250)
+    except Exception:
+        pass
+
+
+def _click_add_to_cart_if_present(page: Any) -> bool:
+    for sel in ADD_TO_CART_SELECTORS:
+        try:
+            btn = page.locator(sel).first
+            if btn.count() > 0 and btn.is_visible() and btn.is_enabled():
+                _select_required_product_options(page)
+                btn.scroll_into_view_if_needed()
+                btn.click(timeout=5000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _collect_candidate_hrefs(page: Any, selectors: Sequence[str], limit: int = 8) -> list[str]:
+    base_url = page.url
+    seen: set[str] = set()
+    urls: list[str] = []
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            count = min(loc.count(), 25)
+            for i in range(count):
+                href = loc.nth(i).get_attribute("href")
+                if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                    continue
+                abs_url = urljoin(base_url, href.strip())
+                if any(
+                    skip in abs_url.lower()
+                    for skip in ("customer/account", "wishlist", "checkout", "impressum", "datenschutz")
+                ):
+                    continue
+                if abs_url not in seen:
+                    seen.add(abs_url)
+                    urls.append(abs_url)
+                    if len(urls) >= limit:
+                        return urls
+        except Exception:
+            continue
+    return urls
+
+
+def _wait_for_magento_cart_in_storage(page: Any, timeout_sec: float = 8.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_sec
+    last_parsed = parse_mage_cache_result(None)
+    while time.monotonic() < deadline:
+        try:
+            raw = page.evaluate(MAGE_CACHE_JS)
+            last_parsed = parse_mage_cache_result(raw)
+            if last_parsed["in_cart"]:
+                return last_parsed
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+    return last_parsed
+
+
+def _open_checkout_page(page: Any) -> bool:
+    if _is_checkout_address_form_visible(page):
+        return True
+
+    for mini_sel in MINICART_SELECTORS:
+        try:
+            mini = page.locator(mini_sel).first
+            if mini.count() > 0 and mini.is_visible():
+                mini.click(timeout=2000)
+                page.wait_for_timeout(800)
+                break
+        except Exception:
+            continue
+
+    for chk_sel in CHECKOUT_TRIGGER_SELECTORS:
+        try:
+            btn = page.locator(chk_sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=5000)
+                page.wait_for_timeout(2000)
+                break
+        except Exception:
+            continue
+
+    if _is_checkout_address_form_visible(page):
+        return True
+
+    base_url = page.url
+    for path in ("/checkout/", "/onestepcheckout/", "/checkout"):
+        try:
+            page.goto(urljoin(base_url, path), wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2500)
+            _dismiss_overlays(page)
+            if _is_checkout_address_form_visible(page):
+                return True
+        except Exception:
+            continue
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if _is_checkout_address_form_visible(page):
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
+def _run_task4_agent_to_checkout(cdp_port: int, target_url: str, max_steps: int, timeout_sec: int) -> None:
+    import magento_cart_agent as task4
+
+    if task4.Agent is None or task4.Browser is None:
+        raise RuntimeError("browser-use==1.0.6 is required when --use-agent is enabled")
+
+    _, llm_model = task4.resolve_llm("auto", os.environ.get("MAGENTO_MODEL"), None)
+    cdp_url = f"http://127.0.0.1:{cdp_port}"
+    task4._cdp_url = cdp_url
+    task4._current_url = target_url
+    task4._allowed_hosts = {task4.extract_host(target_url)}
+
+    async def _runner() -> None:
+        await task4.wait_for_cdp_ready(cdp_url)
+        bu_browser = task4.Browser(cdp_url=cdp_url, keep_alive=True)
+        try:
+            agent = task4.Agent(
+                task=task4.build_agent_task_prompt(target_url),
+                llm=llm_model,
+                browser=bu_browser,
+                tools=task4.tools,
+            )
+            await task4._run_agent_with_timeout(agent, max_steps=max_steps, timeout_sec=timeout_sec)
+        finally:
+            await bu_browser.stop()
+
+    asyncio.run(_runner())
+
+
+def navigate_to_checkout_address_form(
+    page: Any,
+    target_url: str,
+    *,
+    use_agent: bool = False,
+    cdp_port: int = 9222,
+    max_steps: int = 25,
+    timeout_sec: int = 120,
+) -> tuple[bool, str, str | None]:
+    normalized = normalize_url(target_url)
+    if not normalized:
+        return False, "unknown", "Empty website URL"
+
+    if use_agent:
+        _run_task4_agent_to_checkout(cdp_port, normalized, max_steps=max_steps, timeout_sec=timeout_sec)
+        if _is_checkout_address_form_visible(page):
+            _scroll_address_form_into_view(page)
+            return True, "magento", None
+        return False, "unknown", "Checkout address form not visible after Browser-Use agent run"
+
+    initial_status: int | None = None
+    initial_headers: dict[str, str] = {}
+    resp = page.goto(normalized, wait_until="domcontentloaded", timeout=30000)
+    if resp is not None:
+        initial_status = resp.status
+        try:
+            initial_headers = resp.all_headers()
+        except Exception:
+            initial_headers = dict(resp.headers)
+    page.wait_for_timeout(1500)
+    _dismiss_overlays(page)
+
+    info = page.evaluate(PAGE_INSPECT_JS)
+    cf = detect_cloudflare_signals(
+        title=str(info.get("title") or ""),
+        html=str(info.get("html") or ""),
+        cookies=page.context.cookies([normalized]),
+        status_code=initial_status,
+        headers=initial_headers,
+        has_challenge_dom=bool(info.get("hasChallengeForm")),
+    )
+    if cf["blocked"]:
+        return False, "unknown", f"Blocked by Cloudflare ({', '.join(cf['markers'])})"
+
+    platform = detect_platform_signals(
+        html=str(info.get("html") or ""),
+        globals_info=dict(info.get("globals") or {}),
+        local_storage_keys=list(info.get("localStorageKeys") or []),
+        cookies=page.context.cookies([normalized]),
+    )
+    if platform not in ("magento", "unknown"):
+        return False, platform, f"Non-Magento platform detected: {platform}"
+
+    if _is_checkout_address_form_visible(page):
+        _scroll_address_form_into_view(page)
+        return True, "magento" if platform == "unknown" else platform, None
+
+    added = _click_add_to_cart_if_present(page)
+    if not added:
+        product_urls = _collect_candidate_hrefs(page, PRODUCT_LINK_SELECTORS, limit=6)
+        if not product_urls:
+            for cat_url in _collect_candidate_hrefs(page, CATEGORY_LINK_SELECTORS, limit=4):
+                try:
+                    page.goto(cat_url, wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_timeout(1200)
+                    _dismiss_overlays(page)
+                    if _click_add_to_cart_if_present(page):
+                        added = True
+                        break
+                    product_urls = _collect_candidate_hrefs(page, PRODUCT_LINK_SELECTORS, limit=6)
+                    if product_urls:
+                        break
+                except Exception:
+                    continue
+
+        if not added:
+            for prod_url in product_urls:
+                try:
+                    page.goto(prod_url, wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_timeout(1200)
+                    _dismiss_overlays(page)
+                    if _click_add_to_cart_if_present(page):
+                        added = True
+                        break
+                except Exception:
+                    continue
+
+    if not added:
+        return False, platform, "Could not locate or click an Add to Cart button"
+
+    cart = _wait_for_magento_cart_in_storage(page, timeout_sec=8.0)
+    if not cart["in_cart"]:
+        LOGGER.warning("[%s] mage-cache-storage did not immediately show in_cart=True; attempting checkout anyway", normalized)
+
+    reached = _open_checkout_page(page)
+    if not reached:
+        return False, "magento" if cart["found"] else platform, "Checkout address form did not appear"
+
+    _dismiss_overlays(page)
+    _scroll_address_form_into_view(page)
+    return True, "magento" if cart["found"] else platform, None
+
+
+def _start_page_screencast(page: Any, video_path: Path, width: int, height: int) -> None:
+    screencast = getattr(page, "screencast", None)
+    if screencast is None:
+        raise RuntimeError(
+            "page.screencast API is unavailable. Upgrade Playwright to >= 1.59.0 (pip install -U 'playwright>=1.59.0')."
+        )
+    screencast.show_actions(cursor="pointer", duration=600)
+    screencast.start(path=str(video_path), size={"width": width, "height": height})
+
+
+def _stop_page_screencast(page: Any) -> None:
+    screencast = getattr(page, "screencast", None)
+    if screencast is not None:
+        screencast.stop()
+
+
+def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
+    from playwright.sync_api import sync_playwright
+
+    ensure_companies_table()
+    rows = fetch_companies_without_video(company_name=args.company, limit=args.limit)
+    if not rows:
+        LOGGER.info("No companies without video found.")
+        return []
+
+    ext_dir = ensure_extension_installed(
+        args.extension_dir,
+        auto_download=not args.no_auto_download,
+    )
+    profile_dir = Path(args.profile_dir).resolve()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    video_dir = Path(args.video_dir).resolve()
+    video_dir.mkdir(parents=True, exist_ok=True)
+
+    launch_args = [
+        f"--disable-extensions-except={ext_dir}",
+        f"--load-extension={ext_dir}",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    if args.use_agent:
+        launch_args.extend([
+            f"--remote-debugging-port={args.cdp_port}",
+            "--remote-allow-origins=*",
+        ])
+
+    results: list[dict[str, Any]] = []
+
+    with sync_playwright() as p:
+        LOGGER.info(
+            "Launching bundled Playwright Chromium (headed) with profile=%s, extension=%s",
+            profile_dir,
+            ext_dir,
+        )
+        context = p.chromium.launch_persistent_context(
+            str(profile_dir),
+            channel="chromium",
+            headless=False,
+            ignore_default_args=["--disable-extensions"],
+            args=launch_args,
+            viewport={"width": args.width, "height": args.height},
+        )
+        try:
+            ext_id = verify_extension_loaded(context, ext_dir=ext_dir)
+            LOGGER.info("QWFV extension loaded: chrome-extension://%s/", ext_id)
+
+            for idx, raw_row in enumerate(rows, start=1):
+                company_name = raw_row["company_name"]
+                company_id = int(raw_row["id"])
+                LOGGER.info("[%d/%d] Processing company: %s", idx, len(rows), company_name)
+
+                row, address_source, addr_ok = ensure_company_postal_address(
+                    raw_row,
+                    timeout=args.http_timeout,
+                    use_playwright_fallback=not args.no_impressum_playwright,
+                )
+                if not addr_ok:
+                    results.append(
+                        {
+                            "company_name": company_name,
+                            "status": "address_incomplete",
+                            "video_path": None,
+                            "video_url": None,
+                            "address_source": address_source,
+                            "country": None,
+                            "city_autofilled": False,
+                            "street_suggested": False,
+                            "error": "Postal address (postcode/city/street/house_no) incomplete after Impressum fallback",
+                        }
+                    )
+                    continue
+
+                web = str(row.get("web") or "").strip()
+                if not web:
+                    results.append(
+                        {
+                            "company_name": company_name,
+                            "status": "no_website",
+                            "video_path": None,
+                            "video_url": None,
+                            "address_source": address_source,
+                            "country": None,
+                            "city_autofilled": False,
+                            "street_suggested": False,
+                            "error": "Empty web column",
+                        }
+                    )
+                    continue
+
+                page = context.pages[0] if idx == 1 and context.pages else context.new_page()
+                page.bring_to_front()
+
+                video_path = video_dir / f"{sanitize_company_filename(company_name)}.webm"
+                if video_path.exists():
+                    video_path.unlink()
+
+                recording_started = False
+                video_url: str | None = None
+                entry_outcome = None
+                run_error: str | None = None
+                status_label = "failed"
+
+                try:
+                    reached, platform, nav_err = navigate_to_checkout_address_form(
+                        page,
+                        web,
+                        use_agent=args.use_agent,
+                        cdp_port=args.cdp_port,
+                        max_steps=args.max_steps,
+                        timeout_sec=args.agent_timeout,
+                    )
+                    if not reached:
+                        status_label = "blocked" if (nav_err and "Cloudflare" in nav_err) else (
+                            "platform_mismatch" if platform not in ("magento", "unknown") else "checkout_failed"
+                        )
+                        run_error = nav_err
+                    else:
+                        _start_page_screencast(page, video_path, args.width, args.height)
+                        recording_started = True
+
+                        entry_outcome = perform_address_entry_scenario(
+                            page,
+                            postcode=str(row["postcode"]).strip(),
+                            city=str(row["city"]).strip(),
+                            street=str(row["street"]).strip(),
+                            house_no=str(row["house_no"]).strip(),
+                            custom_suggestion_selector=args.suggestion_selector,
+                        )
+                        status_label = "recorded"
+                except Exception as exc:
+                    run_error = str(exc)
+                    LOGGER.error("[%s] Recording error: %s", company_name, exc)
+                finally:
+                    if recording_started:
+                        try:
+                            _stop_page_screencast(page)
+                        except Exception as stop_exc:
+                            LOGGER.error("[%s] Failed stopping screencast: %s", company_name, stop_exc)
+                            if not run_error:
+                                run_error = str(stop_exc)
+
+                saved_video_path: str | None = str(video_path) if video_path.exists() else None
+                if status_label == "recorded" and saved_video_path and not args.no_upload:
+                    try:
+                        video_url = UploadVideo(
+                            server_url=args.server,
+                            video_path=saved_video_path,
+                            company_name=company_name,
+                            wait_for_zoom=False,
+                        )
+                        status_label = "uploaded"
+                    except Exception as up_exc:
+                        run_error = f"Video recorded but upload failed: {up_exc}"
+                        LOGGER.error("[%s] %s", company_name, run_error)
+
+                if status_label in ("recorded", "uploaded"):
+                    update_company_address_and_status(
+                        company_id,
+                        postcode=str(row.get("postcode") or "").strip() or None,
+                        city=str(row.get("city") or "").strip() or None,
+                        street=str(row.get("street") or "").strip() or None,
+                        house_no=str(row.get("house_no") or "").strip() or None,
+                        country=entry_outcome.country if entry_outcome else "Deutschland",
+                        status=int(CompanyStatus.OK),
+                    )
+
+                record = {
+                    "company_name": company_name,
+                    "status": status_label,
+                    "video_path": saved_video_path,
+                    "video_url": video_url,
+                    "address_source": address_source,
+                    "country": entry_outcome.country if entry_outcome else None,
+                    "city_autofilled": entry_outcome.city_autofilled if entry_outcome else False,
+                    "street_suggested": entry_outcome.street_suggested if entry_outcome else False,
+                    "error": run_error,
+                }
+                results.append(record)
+                LOGGER.info(
+                    "[%s] status=%s address_source=%s city_autofilled=%s street_suggested=%s video_url=%s",
+                    company_name,
+                    status_label,
+                    address_source,
+                    record["city_autofilled"],
+                    record["street_suggested"],
+                    video_url,
+                )
+
+                if args.stop_on_first and status_label in ("recorded", "uploaded"):
+                    LOGGER.info("--stop-on-first triggered after %s", company_name)
+                    break
+        finally:
+            context.close()
+
+    return results
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    _pre_load_env(argv)
+
+    parser = argparse.ArgumentParser(
+        description="Record Magento checkout address entry with the QWFV autofill Chrome extension."
+    )
+    parser.add_argument(
+        "--env-file",
+        default=os.environ.get("QWFV_ENV_FILE", ".env"),
+        help="Path to .env file loaded before resolving defaults.",
+    )
+    parser.add_argument(
+        "--company",
+        default=os.environ.get("QWFV_COMPANY"),
+        help="Process only this exact company_name from PostgreSQL.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=int(os.environ["QWFV_LIMIT"]) if os.environ.get("QWFV_LIMIT") else None,
+        help="Process at most N companies without video.",
+    )
+    parser.add_argument(
+        "--extension-dir",
+        default=os.environ.get("QWFV_EXTENSION_DIR", DEFAULT_EXTENSION_DIR),
+        help="Directory containing extracted QWFV extension (manifest.json).",
+    )
+    parser.add_argument(
+        "--no-auto-download",
+        action="store_true",
+        default=_env_bool("QWFV_NO_AUTO_DOWNLOAD", False),
+        help="Do not download QWFV extension zip automatically if missing.",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        default=os.environ.get("QWFV_PROFILE_DIR", DEFAULT_PROFILE_DIR),
+        help="Persistent Chromium profile directory (default: ./.chrome-profile).",
+    )
+    parser.add_argument(
+        "--server",
+        default=os.environ.get("QWFV_SERVER_URL", os.environ.get("SERVER_URL", "http://localhost:8000")),
+        help="Web-service base URL for POST /upload (default: http://localhost:8000).",
+    )
+    parser.add_argument(
+        "--video-dir",
+        default=os.environ.get("QWFV_VIDEO_DIR", "./video"),
+        help="Directory to save recorded checkout videos (default: ./video).",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=_env_int("QWFV_WIDTH", 1280),
+        help="Viewport and video width (default: 1280).",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=_env_int("QWFV_HEIGHT", 720),
+        help="Viewport and video height (default: 720).",
+    )
+    parser.add_argument(
+        "--suggestion-selector",
+        default=os.environ.get("QWFV_SUGGESTION_SELECTOR"),
+        help="Optional CSS selector override for QWFV autocomplete suggestion items.",
+    )
+    parser.add_argument(
+        "--stop-on-first",
+        action="store_true",
+        default=_env_bool("QWFV_STOP_ON_FIRST", False),
+        help="Stop after recording the first company successfully.",
+    )
+    parser.add_argument(
+        "--no-upload",
+        action="store_true",
+        default=_env_bool("QWFV_NO_UPLOAD", False),
+        help="Record locally without uploading to --server.",
+    )
+    parser.add_argument(
+        "--use-agent",
+        action="store_true",
+        default=_env_bool("QWFV_USE_AGENT", False),
+        help="Use Task 4 Browser-Use AI agent over CDP to reach checkout instead of deterministic selectors.",
+    )
+    parser.add_argument(
+        "--cdp-port",
+        type=int,
+        default=_env_int("QWFV_CDP_PORT", 9222),
+        help="CDP port used when --use-agent is active (default: 9222).",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=_env_int("QWFV_MAX_STEPS", 25),
+        help="Max agent steps when --use-agent is active (default: 25).",
+    )
+    parser.add_argument(
+        "--agent-timeout",
+        type=int,
+        default=_env_int("QWFV_AGENT_TIMEOUT", 120),
+        help="Agent timeout seconds when --use-agent is active (default: 120).",
+    )
+    parser.add_argument(
+        "--http-timeout",
+        type=int,
+        default=_env_int("QWFV_HTTP_TIMEOUT", 15),
+        help="HTTP timeout seconds for Impressum fallback (default: 15).",
+    )
+    parser.add_argument(
+        "--no-impressum-playwright",
+        action="store_true",
+        default=_env_bool("QWFV_NO_IMPRESSUM_PLAYWRIGHT", False),
+        help="Disable Playwright fallback inside Task 3 Impressum extraction.",
+    )
+    parser.add_argument(
+        "--output",
+        default=os.environ.get("QWFV_OUTPUT", "qwfv_results.json"),
+        help="Output path for per-company JSON results (default: qwfv_results.json).",
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    configure_logging()
+    args = parse_args(argv)
+    try:
+        results = process_companies(args)
+    except Exception as exc:
+        LOGGER.error("Fatal error: %s", exc)
+        return 1
+
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    LOGGER.info("Saved %d result(s) to %s", len(results), output_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

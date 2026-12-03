@@ -23,7 +23,7 @@ services:
   db:
     image: postgres:16
     ports:
-      - "5432:5432"
+      - "${HOST_DB_PORT:-5433}:5432"
     environment:
       POSTGRES_DB: videos
       POSTGRES_USER: video_user
