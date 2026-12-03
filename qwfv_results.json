@@ -1,0 +1,24 @@
+[
+  {
+    "company_name": "nutrimmun GmbH",
+    "status": "uploaded",
+    "video_path": "C:\\Users\\fogme\\OneDrive\\Desktop\\TEST\\video\\nutrimmun_GmbH.webm",
+    "video_url": "http://localhost:8000/media/nutrimmun_GmbH.webm",
+    "address_source": "DB",
+    "country": "Deutschland",
+    "city_autofilled": true,
+    "street_suggested": true,
+    "error": null
+  },
+  {
+    "company_name": "Barolo & Champagne GbR",
+    "status": "platform_mismatch",
+    "video_path": null,
+    "video_url": null,
+    "address_source": "Impressum",
+    "country": null,
+    "city_autofilled": false,
+    "street_suggested": false,
+    "error": "Non-Magento platform detected: shopware"
+  }
+]
