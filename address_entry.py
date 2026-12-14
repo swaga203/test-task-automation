@@ -31,6 +31,7 @@ COUNTRY_SELECTORS: tuple[str, ...] = (
     'select[name="country_id"]',
     'select[name*="country"]',
     'select[id*="country"]',
+    'select[name*="land" i]',
     'select[autocomplete="country"]',
     'select[autocomplete="country-name"]',
 )
@@ -40,6 +41,7 @@ POSTCODE_SELECTORS: tuple[str, ...] = (
     'input[name*="postcode"]',
     'input[name*="zip"]',
     'input[name*="plz"]',
+    'input[name*="postleitzahl" i]',
     'input[id*="postcode"]',
     'input[autocomplete="postal-code"]',
 )
@@ -59,6 +61,7 @@ STREET_SELECTORS: tuple[str, ...] = (
     'input[name*="street[0]"]',
     'input[name*="street"]',
     'input[name*="strasse"]',
+    'input[name*="anschrift" i]',
     'input[id*="street"]',
     'input[autocomplete="street-address"]',
     'input[autocomplete="address-line1"]',
@@ -101,12 +104,24 @@ def normalize_suggestion_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
+def _canonicalize_street_token(norm_text: str) -> str:
+    s = re.sub(r"straße\b", "str", norm_text)
+    s = re.sub(r"strasse\b", "str", s)
+    s = re.sub(r"str\.\s*", "str ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def suggestion_matches_target(candidate_text: str | None, target_text: str) -> bool:
     cand = normalize_suggestion_text(candidate_text)
     target = normalize_suggestion_text(target_text)
     if not cand or not target:
         return False
-    return cand == target
+    if cand == target:
+        return True
+    cand_primary = cand.split(",", 1)[0].strip()
+    if cand_primary == target:
+        return True
+    return _canonicalize_street_token(cand_primary) == _canonicalize_street_token(target)
 
 
 def build_suggestion_selectors(custom_selector: str | None = None) -> tuple[str, ...]:
@@ -235,6 +250,41 @@ def _select_country_germany(page: Any) -> str:
         return selected_text or "Deutschland"
 
     raise RuntimeError("Could not set country to Deutschland (DE)")
+
+
+def reveal_manual_address_fields(page: Any) -> None:
+    try:
+        page.evaluate(
+            """() => {
+                try {
+                    const bypassLink = document.querySelector('.address-autofill-bypass a');
+                    if (bypassLink && bypassLink.offsetParent !== null) {
+                        bypassLink.click();
+                    }
+                    if (typeof window.require === 'function') {
+                        const reveal = (reg) => {
+                            if (!reg || typeof reg.filter !== 'function') return;
+                            for (const bp of reg.filter(c => c && typeof c.editAddress === 'function')) {
+                                try { bp.editAddress(); } catch (e) {}
+                            }
+                            for (const comp of reg.filter(c => c && typeof c.toggleFields === 'function' && typeof c.visible === 'function')) {
+                                try {
+                                    comp.visible(false);
+                                    comp.toggleFields(true, true);
+                                } catch (e) {}
+                            }
+                        };
+                        if (typeof window.require.defined === 'function' && window.require.defined('uiRegistry')) {
+                            reveal(window.require('uiRegistry'));
+                        } else {
+                            window.require(['uiRegistry'], reveal);
+                        }
+                    }
+                } catch (e) {}
+            }"""
+        )
+    except Exception:
+        pass
 
 
 def _read_selected_country_label(select_loc: Any) -> str:
@@ -464,6 +514,7 @@ def perform_address_entry_scenario(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> AddressEntryOutcome:
     selected_country = _select_country_germany(page)
+    reveal_manual_address_fields(page)
     sleep_fn(0.4)
 
     postcode_loc = _find_first_visible_locator(page, POSTCODE_SELECTORS, timeout_ms=5000)

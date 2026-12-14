@@ -7,11 +7,12 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -23,14 +24,24 @@ from address_entry import (
     is_address_complete,
     merge_missing_address_fields,
     perform_address_entry_scenario,
+    reveal_manual_address_fields,
 )
 from enrich_companies import (
     enrich_one_company,
     ensure_companies_table,
     get_db_connection,
     load_dotenv_file,
+    update_company_status,
 )
-from impressum import CompanyStatus, normalize_url
+from impressum import (
+    CompanyStatus,
+    evaluate_extraction,
+    extract_impressum_with_deepseek,
+    extract_visible_text,
+    find_impressum_link,
+    normalize_url,
+    optimize_impressum_text,
+)
 from magento_cart_agent import (
     MAGE_CACHE_JS,
     PAGE_INSPECT_JS,
@@ -54,8 +65,14 @@ COOKIE_ACCEPT_SELECTORS: tuple[str, ...] = (
     ".cf2-accept-all",
     'button[data-cookiefirst-action="accept"]',
     "#btn-cookie-allow",
+    ".amgdprcookie-button",
+    ".klaviyo-close-form",
+    'button[aria-label="Close dialog"]',
+    '[role="dialog"] button[aria-label*="Close" i]',
     'button:has-text("Alle akzeptieren")',
     'button:has-text("Alles akzeptieren")',
+    'button:has-text("Cookies ablehnen")',
+    'button:has-text("Einstellungen speichern")',
     'button:has-text("Accept all")',
     'button:has-text("Accept All")',
     'button:has-text("Akzeptieren")',
@@ -69,6 +86,7 @@ ADD_TO_CART_SELECTORS: tuple[str, ...] = (
     "button.tocart",
     'button[title="In den Warenkorb"]',
     'button[title="Add to Cart"]',
+    'button[aria-label*="Warenkorb" i]',
     'button:has-text("In den Warenkorb")',
     'button:has-text("Add to Cart")',
     'button:has-text("In den Einkaufswagen")',
@@ -77,6 +95,7 @@ ADD_TO_CART_SELECTORS: tuple[str, ...] = (
 PRODUCT_LINK_SELECTORS: tuple[str, ...] = (
     "a.product-item-link",
     ".product-item-info a.product-item-photo",
+    ".product-image-container a[href]",
     ".product-item a[href]",
     ".products-grid a[href]",
     ".product-items a[href]",
@@ -97,6 +116,14 @@ CHECKOUT_TRIGGER_SELECTORS: tuple[str, ...] = (
     'button:has-text("Proceed to Checkout")',
     'a:has-text("Proceed to Checkout")',
     'a[href*="/checkout"]',
+)
+
+GUEST_CHECKOUT_SELECTORS: tuple[str, ...] = (
+    'button:has-text("Als Gast")',
+    'a:has-text("Als Gast")',
+    'button:has-text("Ohne Registrierung")',
+    'a:has-text("Ohne Registrierung")',
+    'button:has-text("Guest")',
 )
 
 MINICART_SELECTORS: tuple[str, ...] = (
@@ -144,6 +171,68 @@ def _env_int(name: str, default: int) -> int:
 def sanitize_company_filename(company_name: str) -> str:
     cleaned = "".join(c if c.isalnum() else "_" for c in company_name.strip())
     return cleaned or "company"
+
+
+def build_video_stem(company_name: str, filename_prefix: str | None = None) -> str:
+    base_name = sanitize_company_filename(company_name)
+    if filename_prefix and filename_prefix.strip():
+        clean_prefix = sanitize_company_filename(filename_prefix).strip("_")
+        if clean_prefix:
+            return f"{clean_prefix}_{base_name}"
+    return base_name
+
+
+def load_domains_file(domains_file: str | Path) -> list[str]:
+    path = Path(domains_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Domains file not found: {path}")
+    domains: list[str] = []
+    seen: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line not in seen:
+            seen.add(line)
+            domains.append(line)
+    return domains
+
+
+def _domain_to_company_and_url(entry: str) -> tuple[str, str]:
+    normalized = normalize_url(entry)
+    parsed = urlparse(normalized)
+    host = (parsed.netloc or entry).strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host or entry.strip(), normalized
+
+
+def ensure_domains_in_companies(domains: Sequence[str]) -> list[str]:
+    company_names: list[str] = []
+    if not domains:
+        return company_names
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            for entry in domains:
+                company_name, web_url = _domain_to_company_and_url(entry)
+                if not company_name:
+                    continue
+                cursor.execute(
+                    """
+                    INSERT INTO companies (company_name, web, updated_at)
+                    VALUES (%s, %s, NOW())
+                    ON CONFLICT (company_name) DO UPDATE SET
+                        web = COALESCE(NULLIF(TRIM(companies.web), ''), EXCLUDED.web),
+                        updated_at = NOW();
+                    """,
+                    (company_name, web_url),
+                )
+                company_names.append(company_name)
+            conn.commit()
+    finally:
+        conn.close()
+    return company_names
 
 
 def _locate_manifest_dir(root_dir: Path) -> Path | None:
@@ -207,15 +296,23 @@ def ensure_extension_installed(
 def fetch_companies_without_video(
     company_name: str | None = None,
     limit: int | None = None,
+    company_names: Sequence[str] | None = None,
+    include_existing: bool = False,
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = ["(v.company_name IS NULL OR NULLIF(TRIM(v.video_url), '') IS NULL)"]
+    clauses: list[str] = []
+    if not include_existing:
+        clauses.append("(v.company_name IS NULL OR NULLIF(TRIM(v.video_url), '') IS NULL)")
     params: list[Any] = []
 
     if company_name:
         clauses.append("c.company_name = %s")
         params.append(company_name.strip())
+    if company_names:
+        placeholders = ", ".join(["%s"] * len(company_names))
+        clauses.append(f"c.company_name IN ({placeholders})")
+        params.extend(list(company_names))
 
-    where_sql = f"WHERE {' AND '.join(clauses)}"
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     limit_sql = ""
     if limit is not None and limit > 0:
         limit_sql = "LIMIT %s"
@@ -282,11 +379,95 @@ def update_company_address_and_status(
         conn.close()
 
 
+def _extract_impressum_via_browser_context(
+    browser_context: Any,
+    row: dict[str, Any],
+    timeout_ms: int = 20000,
+) -> bool:
+    company_id = int(row["id"])
+    company_name = str(row["company_name"])
+    normalized_web = normalize_url(row.get("web"))
+    if not normalized_web or browser_context is None:
+        return False
+
+    imp_page = browser_context.new_page()
+    try:
+        try:
+            imp_page.goto(normalized_web, wait_until="domcontentloaded", timeout=timeout_ms)
+            imp_page.wait_for_timeout(1500)
+            _dismiss_overlays(imp_page)
+        except Exception as exc:
+            LOGGER.debug("[%s] Browser Impressum home failed: %s", company_name, exc)
+            return False
+
+        home_url = imp_page.url or normalized_web
+        home_html = imp_page.content()
+        impressum_url = find_impressum_link(home_html, home_url)
+
+        resolved_imp_url: str | None = None
+        visible_text = ""
+
+        candidate_urls: list[str] = []
+        if impressum_url:
+            candidate_urls.append(impressum_url)
+        for path in ("/impressum", "/impressum/", "/imprint", "/de/impressum", "/de-de/impressum"):
+            cand = urljoin(home_url, path)
+            if cand not in candidate_urls:
+                candidate_urls.append(cand)
+
+        for cand_url in candidate_urls:
+            try:
+                resp = imp_page.goto(cand_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                if resp is not None and resp.status >= 400:
+                    continue
+                imp_page.wait_for_timeout(1000)
+                _dismiss_overlays(imp_page)
+                text = extract_visible_text(imp_page.content())
+                lower_t = text.lower()
+                if text and (
+                    cand_url == impressum_url
+                    or any(tok in lower_t for tok in ("impressum", "imprint", "ust-id", "hrb", "amtsgericht", "§ 5"))
+                ):
+                    resolved_imp_url = imp_page.url or cand_url
+                    visible_text = text
+                    break
+            except Exception:
+                continue
+
+        if not visible_text:
+            return False
+
+        opt = optimize_impressum_text(visible_text)
+        if not opt.text.strip():
+            return False
+
+        with requests.Session() as session:
+            parsed_json = extract_impressum_with_deepseek(opt.text, session=session)
+        status, fields = evaluate_extraction(parsed_json, company_name)
+        update_company_status(
+            company_id,
+            status,
+            impressum_url=resolved_imp_url,
+            fields=fields,
+        )
+        LOGGER.info("[%s] Browser Impressum fallback (%s) -> status=%s (%d)", company_name, resolved_imp_url, status.name, int(status))
+        return True
+    except Exception as exc:
+        LOGGER.warning("[%s] Browser Impressum fallback failed: %s", company_name, exc)
+        return False
+    finally:
+        try:
+            imp_page.close()
+        except Exception:
+            pass
+
+
 def ensure_company_postal_address(
     row: dict[str, Any],
     *,
     timeout: int = 15,
     use_playwright_fallback: bool = True,
+    browser_context: Any = None,
 ) -> tuple[dict[str, Any], str, bool]:
     if is_address_complete(row):
         return dict(row), "DB", True
@@ -300,7 +481,7 @@ def ensure_company_postal_address(
             row=row,
             session=session,
             timeout=timeout,
-            use_playwright_fallback=use_playwright_fallback,
+            use_playwright_fallback=False if browser_context is not None else use_playwright_fallback,
         )
 
     refreshed = _fetch_company_by_id(company_id) or dict(row)
@@ -316,6 +497,21 @@ def ensure_company_postal_address(
     for key in ("postcode", "city", "street", "house_no", "country"):
         if merged.get(key) and not str(refreshed.get(key) or "").strip():
             refreshed[key] = merged[key]
+
+    if not is_address_complete(refreshed) and browser_context is not None and use_playwright_fallback:
+        if _extract_impressum_via_browser_context(browser_context, row, timeout_ms=max(timeout * 1000, 15000)):
+            refreshed = _fetch_company_by_id(company_id) or refreshed
+            raw_json = refreshed.get("raw_json")
+            if isinstance(raw_json, str):
+                try:
+                    raw_json = json.loads(raw_json)
+                except json.JSONDecodeError:
+                    raw_json = {}
+            extracted_postal = raw_json.get("postal_address") if isinstance(raw_json, dict) else None
+            merged = merge_missing_address_fields(refreshed, extracted_postal)
+            for key in ("postcode", "city", "street", "house_no", "country"):
+                if merged.get(key) and not str(refreshed.get(key) or "").strip():
+                    refreshed[key] = merged[key]
 
     complete = is_address_complete(refreshed)
     new_status = int(CompanyStatus.OK) if complete else int(CompanyStatus.ADDRESS_INCOMPLETE)
@@ -587,6 +783,63 @@ def _wait_for_magento_cart_in_storage(page: Any, timeout_sec: float = 8.0) -> di
     return last_parsed
 
 
+def _build_store_checkout_urls(current_url: str) -> tuple[list[str], list[str]]:
+    parsed = urlparse(current_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    prefixes: list[str] = []
+    if segs and len(segs[0]) in (2, 5) and ("-" in segs[0] or segs[0].isalpha()):
+        if segs[0].lower() not in ("checkout", "customer", "catalog", "media", "static"):
+            prefixes.append(f"/{segs[0]}")
+    prefixes.append("")
+
+    cart_urls: list[str] = []
+    checkout_urls: list[str] = []
+    for pref in prefixes:
+        for c_path in (f"{pref}/checkout/cart/",):
+            u = f"{origin}{c_path}" if origin else c_path
+            if u not in cart_urls:
+                cart_urls.append(u)
+        for chk_path in (f"{pref}/checkout/", f"{pref}/onestepcheckout/", f"{pref}/checkout"):
+            u = f"{origin}{chk_path}" if origin else chk_path
+            if u not in checkout_urls:
+                checkout_urls.append(u)
+    return cart_urls, checkout_urls
+
+
+def _wait_for_checkout_form(page: Any, timeout_sec: float = 6.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        reveal_manual_address_fields(page)
+        if _is_checkout_address_form_visible(page):
+            return True
+        page.wait_for_timeout(400)
+    return False
+
+
+def _click_checkout_triggers(page: Any) -> bool:
+    for chk_sel in CHECKOUT_TRIGGER_SELECTORS:
+        try:
+            btn = page.locator(chk_sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=5000)
+                if _wait_for_checkout_form(page, timeout_sec=6.0):
+                    return True
+                break
+        except Exception:
+            continue
+    for guest_sel in GUEST_CHECKOUT_SELECTORS:
+        try:
+            btn = page.locator(guest_sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=3000)
+                if _wait_for_checkout_form(page, timeout_sec=5.0):
+                    return True
+        except Exception:
+            continue
+    return _is_checkout_address_form_visible(page)
+
+
 def _open_checkout_page(page: Any) -> bool:
     if _is_checkout_address_form_visible(page):
         return True
@@ -601,36 +854,47 @@ def _open_checkout_page(page: Any) -> bool:
         except Exception:
             continue
 
-    for chk_sel in CHECKOUT_TRIGGER_SELECTORS:
-        try:
-            btn = page.locator(chk_sel).first
-            if btn.count() > 0 and btn.is_visible():
-                btn.click(timeout=5000)
-                page.wait_for_timeout(2000)
-                break
-        except Exception:
-            continue
-
-    if _is_checkout_address_form_visible(page):
+    if _click_checkout_triggers(page):
         return True
 
-    base_url = page.url
-    for path in ("/checkout/", "/onestepcheckout/", "/checkout"):
+    cart_urls, checkout_urls = _build_store_checkout_urls(page.url)
+    for cart_url in cart_urls:
         try:
-            page.goto(urljoin(base_url, path), wait_until="domcontentloaded", timeout=25000)
-            page.wait_for_timeout(2500)
+            page.goto(cart_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(1500)
             _dismiss_overlays(page)
-            if _is_checkout_address_form_visible(page):
+            if _click_checkout_triggers(page):
                 return True
         except Exception:
             continue
 
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        if _is_checkout_address_form_visible(page):
-            return True
-        page.wait_for_timeout(500)
-    return False
+    for chk_url in checkout_urls:
+        try:
+            page.goto(chk_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2000)
+            _dismiss_overlays(page)
+            if _wait_for_checkout_form(page, timeout_sec=6.0):
+                return True
+            if _click_checkout_triggers(page):
+                return True
+        except Exception:
+            continue
+
+    return _wait_for_checkout_form(page, timeout_sec=4.0)
+
+
+def _find_checkout_page_in_context(page: Any) -> Any | None:
+    if _is_checkout_address_form_visible(page):
+        return page
+    context = getattr(page, "context", None)
+    if context is not None:
+        for candidate in reversed(getattr(context, "pages", []) or []):
+            try:
+                if _is_checkout_address_form_visible(candidate):
+                    return candidate
+            except Exception:
+                continue
+    return None
 
 
 def _run_task4_agent_to_checkout(cdp_port: int, target_url: str, max_steps: int, timeout_sec: int) -> None:
@@ -659,7 +923,19 @@ def _run_task4_agent_to_checkout(cdp_port: int, target_url: str, max_steps: int,
         finally:
             await bu_browser.stop()
 
-    asyncio.run(_runner())
+    error_box: list[BaseException] = []
+
+    def _thread_entry() -> None:
+        try:
+            asyncio.run(_runner())
+        except BaseException as exc:
+            error_box.append(exc)
+
+    worker = threading.Thread(target=_thread_entry, daemon=True)
+    worker.start()
+    worker.join()
+    if error_box:
+        raise error_box[0]
 
 
 def navigate_to_checkout_address_form(
@@ -677,8 +953,38 @@ def navigate_to_checkout_address_form(
 
     if use_agent:
         _run_task4_agent_to_checkout(cdp_port, normalized, max_steps=max_steps, timeout_sec=timeout_sec)
-        if _is_checkout_address_form_visible(page):
-            _scroll_address_form_into_view(page)
+        context = getattr(page, "context", None)
+        cand_pages = list(getattr(context, "pages", []) or []) if context is not None else [page]
+        already_on_checkout = any(
+            "checkout" in (getattr(c, "url", "") or "").lower()
+            and "/cart" not in (getattr(c, "url", "") or "").lower()
+            for c in cand_pages
+        )
+        deadline = time.monotonic() + (15.0 if already_on_checkout else 6.0)
+        checkout_page = None
+        while time.monotonic() < deadline:
+            for c in reversed(cand_pages):
+                if "checkout" in (getattr(c, "url", "") or "").lower() and "/cart" not in (getattr(c, "url", "") or "").lower():
+                    try:
+                        _dismiss_overlays(c)
+                        reveal_manual_address_fields(c)
+                        c.evaluate("window.scrollTo(0, 250)")
+                    except Exception:
+                        pass
+            checkout_page = _find_checkout_page_in_context(page)
+            if checkout_page is not None:
+                break
+            time.sleep(0.5)
+        if checkout_page is None and not already_on_checkout:
+            for cand in reversed(cand_pages):
+                try:
+                    if _open_checkout_page(cand):
+                        checkout_page = _find_checkout_page_in_context(cand) or cand
+                        break
+                except Exception:
+                    continue
+        if checkout_page is not None:
+            _scroll_address_form_into_view(checkout_page)
             return True, "magento", None
         return False, "unknown", "Checkout address form not visible after Browser-Use agent run"
 
@@ -785,7 +1091,17 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
     from playwright.sync_api import sync_playwright
 
     ensure_companies_table()
-    rows = fetch_companies_without_video(company_name=args.company, limit=args.limit)
+    target_names: list[str] | None = None
+    if getattr(args, "domains_file", None):
+        domains = load_domains_file(args.domains_file)
+        target_names = ensure_domains_in_companies(domains)
+
+    rows = fetch_companies_without_video(
+        company_name=args.company,
+        limit=args.limit,
+        company_names=target_names,
+        include_existing=bool(getattr(args, "re_record", False)),
+    )
     if not rows:
         LOGGER.info("No companies without video found.")
         return []
@@ -805,7 +1121,7 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
         f"--load-extension={ext_dir}",
         "--disable-blink-features=AutomationControlled",
     ]
-    if args.use_agent:
+    if args.use_agent or getattr(args, "agent_fallback", False):
         launch_args.extend([
             f"--remote-debugging-port={args.cdp_port}",
             "--remote-allow-origins=*",
@@ -840,6 +1156,7 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
                     raw_row,
                     timeout=args.http_timeout,
                     use_playwright_fallback=not args.no_impressum_playwright,
+                    browser_context=context,
                 )
                 if not addr_ok:
                     results.append(
@@ -874,10 +1191,22 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
                     )
                     continue
 
-                page = context.pages[0] if idx == 1 and context.pages else context.new_page()
+                extra_pages = list(context.pages[1:])
+                for ep in extra_pages:
+                    try:
+                        ep.close()
+                    except Exception:
+                        pass
+                page = context.pages[0] if context.pages else context.new_page()
+                try:
+                    page.goto("about:blank", timeout=5000)
+                except Exception:
+                    pass
                 page.bring_to_front()
+                active_page = page
 
-                video_path = video_dir / f"{sanitize_company_filename(company_name)}.webm"
+                video_stem = build_video_stem(company_name, getattr(args, "filename_prefix", None))
+                video_path = video_dir / f"{video_stem}.webm"
                 if video_path.exists():
                     video_path.unlink()
 
@@ -896,17 +1225,36 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
                         max_steps=args.max_steps,
                         timeout_sec=args.agent_timeout,
                     )
+                    if (
+                        not reached
+                        and getattr(args, "agent_fallback", False)
+                        and not args.use_agent
+                        and platform in ("magento", "unknown")
+                        and not (nav_err and "Cloudflare" in nav_err)
+                    ):
+                        LOGGER.info("[%s] Deterministic checkout failed (%s) -> trying Task 4 AI agent fallback", company_name, nav_err)
+                        reached, platform, nav_err = navigate_to_checkout_address_form(
+                            page,
+                            web,
+                            use_agent=True,
+                            cdp_port=args.cdp_port,
+                            max_steps=args.max_steps,
+                            timeout_sec=args.agent_timeout,
+                        )
+
                     if not reached:
                         status_label = "blocked" if (nav_err and "Cloudflare" in nav_err) else (
                             "platform_mismatch" if platform not in ("magento", "unknown") else "checkout_failed"
                         )
                         run_error = nav_err
                     else:
-                        _start_page_screencast(page, video_path, args.width, args.height)
+                        active_page = _find_checkout_page_in_context(page) or page
+                        active_page.bring_to_front()
+                        _start_page_screencast(active_page, video_path, args.width, args.height)
                         recording_started = True
 
                         entry_outcome = perform_address_entry_scenario(
-                            page,
+                            active_page,
                             postcode=str(row["postcode"]).strip(),
                             city=str(row["city"]).strip(),
                             street=str(row["street"]).strip(),
@@ -920,7 +1268,7 @@ def process_companies(args: argparse.Namespace) -> list[dict[str, Any]]:
                 finally:
                     if recording_started:
                         try:
-                            _stop_page_screencast(page)
+                            _stop_page_screencast(active_page)
                         except Exception as stop_exc:
                             LOGGER.error("[%s] Failed stopping screencast: %s", company_name, stop_exc)
                             if not run_error:
@@ -999,6 +1347,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Process only this exact company_name from PostgreSQL.",
     )
     parser.add_argument(
+        "--domains-file",
+        default=os.environ.get("QWFV_DOMAINS_FILE"),
+        help="Optional text file of target domains/URLs (one per line) to seed into companies and process.",
+    )
+    parser.add_argument(
+        "--filename-prefix",
+        default=os.environ.get("QWFV_FILENAME_PREFIX"),
+        help="Optional prefix (e.g. your surname) prepended to saved .webm filenames.",
+    )
+    parser.add_argument(
+        "--re-record",
+        action="store_true",
+        default=_env_bool("QWFV_RE_RECORD", False),
+        help="Process matching companies even if a video row already exists.",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=int(os.environ["QWFV_LIMIT"]) if os.environ.get("QWFV_LIMIT") else None,
@@ -1066,6 +1430,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Use Task 4 Browser-Use AI agent over CDP to reach checkout instead of deterministic selectors.",
     )
     parser.add_argument(
+        "--agent-fallback",
+        action="store_true",
+        default=_env_bool("QWFV_AGENT_FALLBACK", False),
+        help="Fall back to Task 4 Browser-Use AI agent over CDP if deterministic checkout navigation fails.",
+    )
+    parser.add_argument(
         "--cdp-port",
         type=int,
         default=_env_int("QWFV_CDP_PORT", 9222),
@@ -1074,14 +1444,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=_env_int("QWFV_MAX_STEPS", 25),
-        help="Max agent steps when --use-agent is active (default: 25).",
+        default=_env_int("QWFV_MAX_STEPS", 35),
+        help="Max agent steps when --use-agent is active (default: 35).",
     )
     parser.add_argument(
         "--agent-timeout",
         type=int,
-        default=_env_int("QWFV_AGENT_TIMEOUT", 120),
-        help="Agent timeout seconds when --use-agent is active (default: 120).",
+        default=_env_int("QWFV_AGENT_TIMEOUT", 150),
+        help="Agent timeout seconds when --use-agent is active (default: 150).",
     )
     parser.add_argument(
         "--http-timeout",

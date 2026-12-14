@@ -152,6 +152,9 @@ class _FakePage:
 def test_suggestion_matching_and_selector_building():
     assert ae.suggestion_matches_target("  Berlin  ", "berlin") is True
     assert ae.suggestion_matches_target("München-Nord", "München") is False
+    assert ae.suggestion_matches_target("Hauptstraße, Regensburg", "Hauptstraße") is True
+    assert ae.suggestion_matches_target("Hauptstr., Berlin", "Hauptstraße") is True
+    assert ae.suggestion_matches_target("Hauptstr. 5, Berlin", "Hauptstraße") is False
     selectors = ae.build_suggestion_selectors(".my-qwfv-item")
     assert selectors[0] == ".my-qwfv-item"
     assert '[role="option"]' in selectors
@@ -463,7 +466,119 @@ def test_verify_extension_loaded_and_parse_args(tmp_path: Path, monkeypatch: pyt
         os.environ["QWFV_STOP_ON_FIRST"] = "true"
 
     with patch.object(cav, "load_dotenv_file", side_effect=_fake_load):
-        args = cav.parse_args(["--env-file", str(env_file)])
+        args = cav.parse_args(
+            [
+                "--env-file",
+                str(env_file),
+                "--domains-file",
+                "mentor_domains.txt",
+                "--filename-prefix",
+                "Ivanov",
+                "--agent-fallback",
+            ]
+        )
     assert args.server == "http://localhost:9000"
     assert args.stop_on_first is True
+    assert args.domains_file == "mentor_domains.txt"
+    assert args.filename_prefix == "Ivanov"
+    assert args.agent_fallback is True
     assert cav.sanitize_company_filename("ACME GmbH & Co.") == "ACME_GmbH___Co_"
+    assert cav.build_video_stem("cloer.de", "Ivanov") == "Ivanov_cloer_de"
+    assert cav.build_video_stem("cloer.de", None) == "cloer_de"
+
+    domains_path = tmp_path / "domains.txt"
+    domains_path.write_text("# list\ncloer.de\n\ncorso.de\ncloer.de\n", encoding="utf-8")
+    assert cav.load_domains_file(domains_path) == ["cloer.de", "corso.de"]
+
+
+def test_run_task4_agent_to_checkout_works_inside_running_event_loop():
+    import asyncio
+    import sys
+    import types
+
+    calls: list[str] = []
+
+    class _FakeBrowser:
+        def __init__(self, cdp_url: str, keep_alive: bool = True):
+            calls.append(f"browser:{cdp_url}:{keep_alive}")
+
+        async def stop(self):
+            calls.append("stop")
+
+    class _FakeAgent:
+        def __init__(self, task: str, llm, browser, tools):
+            calls.append(f"agent:{task[:10]}")
+
+    async def _fake_wait(cdp_url: str):
+        calls.append(f"wait:{cdp_url}")
+
+    async def _fake_run(agent, max_steps: int, timeout_sec: int):
+        calls.append(f"run:{max_steps}:{timeout_sec}")
+
+    fake_task4 = types.SimpleNamespace(
+        Agent=_FakeAgent,
+        Browser=_FakeBrowser,
+        tools=[],
+        resolve_llm=lambda *a, **kw: ("deepseek", "fake-model"),
+        extract_host=lambda u: "cloer.de",
+        wait_for_cdp_ready=_fake_wait,
+        build_agent_task_prompt=lambda u: f"go to {u}",
+        _run_agent_with_timeout=_fake_run,
+        _cdp_url="",
+        _current_url="",
+        _allowed_hosts=set(),
+    )
+
+    async def _outer():
+        with patch.dict(sys.modules, {"magento_cart_agent": fake_task4}):
+            cav._run_task4_agent_to_checkout(9222, "https://cloer.de", max_steps=10, timeout_sec=30)
+
+    asyncio.run(_outer())
+    assert "wait:http://127.0.0.1:9222" in calls
+    assert "run:10:30" in calls
+    assert "stop" in calls
+
+
+def test_navigate_to_checkout_waits_when_agent_already_on_checkout():
+    polls = {"count": 0}
+    checkout_page = SimpleNamespace(
+        url="https://cuttools.de/checkout/#shipping",
+        evaluate=lambda *a, **kw: None,
+    )
+    checkout_page.context = SimpleNamespace(pages=[checkout_page])
+
+    def _fake_find(pg):
+        polls["count"] += 1
+        if polls["count"] >= 2:
+            return checkout_page
+        return None
+
+    with (
+        patch.object(cav, "_run_task4_agent_to_checkout"),
+        patch.object(cav, "_find_checkout_page_in_context", side_effect=_fake_find),
+        patch.object(cav, "_dismiss_overlays"),
+        patch.object(cav, "_scroll_address_form_into_view"),
+        patch.object(cav, "_open_checkout_page", side_effect=AssertionError("should not navigate away")),
+        patch("capture_address_video.time.sleep", return_value=None),
+    ):
+        ok, platform, err = cav.navigate_to_checkout_address_form(
+            checkout_page,
+            "https://cuttools.de",
+            use_agent=True,
+        )
+
+    assert ok is True
+    assert platform == "magento"
+    assert err is None
+    assert polls["count"] >= 2
+
+
+def test_reveal_manual_address_fields_runs_and_handles_errors():
+    scripts: list[str] = []
+    ok_page = SimpleNamespace(evaluate=lambda s: scripts.append(s))
+    ae.reveal_manual_address_fields(ok_page)
+    assert len(scripts) == 1
+    assert "uiRegistry" in scripts[0]
+
+    bad_page = SimpleNamespace(evaluate=lambda s: (_ for _ in ()).throw(RuntimeError("boom")))
+    ae.reveal_manual_address_fields(bad_page)
